@@ -1,0 +1,2020 @@
+/*
+ * FileName:         -switch.c
+ * 
+ * Description:    This software is licensed for use according to the terms 
+ *        set by the Shenzhen Taishan Technologies Co., Ltd  license agreement.
+ * 
+ * Author:           King Zhy,  Date: 2018-03-20
+ * 
+ */
+
+#include <app_types.h>
+#include <app_global.h>
+#include <time_stamp.h>
+#include <log.h>
+#include "port_parse.h"
+#include "ipc_global.h"
+#include "module_interface.h"
+#include <queue_msg.h>
+
+#include <shared/port.h>
+#include <bcm/types.h>
+#include <bcm/stg.h>
+
+#include <soc/types.h>
+#include <bcm/port.h>
+#include <bcm/switch.h>
+#include <bcm/stat.h>
+#include <bcm/trunk.h>
+#include <bcm/mcast.h>
+#include <bcm_int/common/trunk.h>
+#include <bcm/stg.h>
+#include <bcm/field.h>
+#include <bcm/cosq.h>
+#include <switch_cmd.h>
+
+#include "switch.h"
+#include <switch_drv.h>
+
+#include <semaphore.h>
+#include <mqueue.h>
+#include <igmp_conf.h>
+#include <igmp_prt.h>
+#include <igmp_ip.h>
+
+#include <sw_l3_route.h>
+#include <dhcp/ts_dhcpGlobal.h>
+
+#define PON_GE_XGE_LLVID_TPID 0x9200
+#define PON_GE_XGE_OUTER_VID_TPID 0x8100
+#define PON_GE_XGE_INNER_VID_TPID 0x88a8
+
+
+/* Default data for configuring RX system */
+static bcm_rx_cfg_t g_rx_cfg = {
+    8 * 1024, /* packet alloc size */
+    4,        /* Packets per chain */
+    1000,     /* Default pkt rate, global (all COS for this device) */
+    100,      /* Burst doesn't matter */
+    {  /* Just configure channel 1 */
+        {0},  /* Channel 0 is usually TX */
+        {    /* Channel 1, default RX */
+            4,                     /* DV count (number of chains) */
+            1000,                  /* Default pkt rate */
+            0,                     /* No flags */
+            0xff                   /* All COS to this channel */
+        }
+    },
+    NULL,     /* Used default RX alloc and free routines */
+    NULL,
+    0        /* flags */
+};
+
+
+process_cmd g_switch_cmd[] = {
+            //{CMD_SWITCH_VLAN, sw_vlan_cmd},
+        };
+
+
+switch_mng g_switch_data;
+sw_l3_route_cfg_t g_l3_route_cfg[4];
+sw_l3_route_rule_t g_l3_rule[l3_RULE_MAX];
+acl_entry_t g_acl_array[MAX_ACL_NUM_ID];
+sw_service_port_tbl_t g_Vport[V_PORT_MAX] = {-1};
+sw_service_mcast_tbl_t g_vport_igmp[SYS_PON_PORT_MAX];
+sw_service_bcast_tbl_t g_vport_bcast[SYS_PON_PORT_MAX];
+
+
+
+int g_sw_igmp_mld_msgid=-1;
+
+int sw_get_igmp_mld_queue_id()
+{
+    return g_switch_data.imgp_mld_packet_queue_id;
+}
+
+int sw_get_pppoe_relay_queue_id()
+{
+    return g_switch_data.pppoe_relay_packet_queue_id;
+}
+
+
+int sw_get_rstp_queue_id()
+{
+    return g_switch_data.rstp_packet_queue_id;
+}
+
+int sw_adaptor_log_cmd(int resp_mod, int cmd, char *data, int len)
+{
+    ipc_t rc = RT_OK;
+    char flag = 0;
+    log_value_cmd(data, &flag);
+    if(flag){
+        ipc_ack(resp_mod, cmd, (u8_t *)data, sizeof(struct zlog), &rc);
+        rc = RT_HAS_SEND_ACK;
+    }
+	
+    return rc;
+}
+
+int rtc_set(int year, int month, int day, int hour, int min, int sec)
+{
+    char args[sizeof("xxxx.xx.xx-xx:xx:xx")] = {0};
+
+    snprintf(args, sizeof(args), "%d.%d.%d-%d:%d:%d", year, month, day, hour, min, sec);
+    //soc_i2c_ds1339_rtc_cfg(0, args);
+
+    return 0;
+}
+
+
+int sw_adaptor_switch_drv_cmd(int resp_mod, int cmd, char *data, int len)
+{
+    ipc_t rc = RT_OK;
+    char flag = 0;
+    ipc_common_msg *msg = (ipc_common_msg *)data;
+    sw_drv_rtc *rtc = NULL;
+    print_debug("switch driver, action=%d", msg->action);
+    switch(msg->action){
+    case CMD_SW_DRV_RTC_TIME_SET:
+        rtc = (sw_drv_rtc *)msg->msg;
+        rc = rtc_set(rtc->year, rtc->month, rtc->day, rtc->hour, rtc->min, rtc->sec);
+        break;
+    case CMD_SW_DRV_RTC_SYNC:
+        rc = sh_process_command(0, "rtc sync");
+        break;
+    case CMD_SW_DRV_RESET_8022:
+        //system_cs8022_reset();
+        break;
+    }
+    
+    return rc;
+}
+
+
+int g_system_vty_config_over = FALSE;
+
+olt_bool system_start_complete()
+{
+    return g_system_vty_config_over;
+}
+
+
+int sw_gpon_port_led_linkstatus(bcm_port_t pon_port, char link_status)
+{
+	int rv;
+	bcm_port_info_t info;
+	
+	info.linkstatus = BCM_PORT_LINK_STATUS_UP;
+	//pon_port = 1;
+	//link_status = 1;
+	//print_debug("==> pon_port = %d, link_status = %d", pon_port, link_status);
+	rv = sw_gpon_led_linkstatus(pon_port, link_status, &info);
+	if(rv)
+		print_err(" Error, sw_gpon_led_linkstatus failed.(%d)", rv);
+	
+	return 0;
+}
+
+
+
+
+int switch_msg_process(int msgcmd, int resp_mod, char *msgbuf, int length)
+{
+    ipc_t rc = 0;   //modified by YCM @20181201: short to ipc_t
+    int i = 0;
+    u16_t port = 0, phy_port = 0;
+    u32_t physical_port_id = 0;
+
+    //PRINT_LOG(PRINT_DBG, "msgcmd=%d", msgcmd);
+
+    switch(msgcmd){
+        case PUSH_EVENT_VTY_INIT_COMPLETE:
+            g_system_vty_config_over = TRUE;
+            print_debug("recv vty config over msg.");
+            break;
+        case CMD_SWITCH_VLAN:
+            rc = sw_vlan_cmd(resp_mod, msgcmd, msgbuf, length);
+            break;
+        case CMD_SWITCH_BCM_SHELL_DEBUG:
+            rc = sw_bcm_shell_debug_cmd(resp_mod, msgcmd, msgbuf, length);
+            break;
+        case CMD_SW_ENABLE_ALL_UPLINK_PORT:
+            ForeachGeId(port){
+                physical_port_id = geif_panel_to_sw(port);
+                bcm_port_enable_set(0, physical_port_id, TRUE);                
+                //fiber set
+                if(port < 5)
+                    continue;
+                if(rc = bcm_port_autoneg_set(0, physical_port_id, 0) < 0) {
+                    print_err(" Error, Failed to set autoneg to false.");
+                }
+                if(rc = bcm_port_pause_set(0, physical_port_id, 0, 0) < 0) {
+                    print_err(" Error, Failed to set tx/rx pause to false.");
+                }
+            }
+            break;
+        case CMD_SYSTEM_LOG:
+            rc = sw_adaptor_log_cmd(resp_mod, msgcmd, msgbuf, length);
+            break;
+        case CMD_SWITCH_PORT:
+            rc = sw_port_adaptor_cmd(resp_mod, msgcmd, msgbuf, length);
+            break;
+        case CMD_SWITCH_MAC:
+            rc = sw_mac_table_adaptor_cmd(resp_mod, msgcmd, msgbuf, length);
+            break;
+        case CMD_SWITCH_DRV:
+            rc = sw_adaptor_switch_drv_cmd(resp_mod, msgcmd, msgbuf, length);
+            break;	
+			case CMD_SWITCH_ACL:
+				rc = sw_acl_cmd(resp_mod, msgcmd, msgbuf, length);
+				break;
+			case CMD_SWITCH_IGMP:
+				rc = sw_igmp_cmd(resp_mod, msgcmd, msgbuf, length);			
+				break;
+			case CMD_SWITCH_RSTP:
+				rc = sw_rstp_cmd(resp_mod, msgcmd, msgbuf, length);			
+				break;
+			case CMD_SWITCH_SERVICE_PORT:
+				rc = sw_service_port_cmd(resp_mod, msgcmd, msgbuf, length);
+				break;
+			case CMD_SWITCH_VLAN_INBAND:
+				rc = sw_vlan_inband_cmd(resp_mod, msgcmd, msgbuf, length);
+				break;
+			case CMD_SWITVH_CONFIG_OUTBAND:
+				rc = sw_outbound_cmd(resp_mod, msgcmd, msgbuf, length);
+				break;
+			case CMD_IGMP_MLD:
+				rc = igmp_mld_cmd(resp_mod, msgcmd, msgbuf, length);
+				break;
+			case CMD_LINK_AGGREGATION:
+				rc = sw_link_aggregation_cmd(resp_mod, msgcmd, msgbuf, length);
+				break;
+			case CMD_SWITCH_SNMP:
+				rc = sw_snmp_cmd(resp_mod, msgcmd, msgbuf, length);
+				break;
+			/*L3 */
+			case CMD_SWITCH_L3_ROUTE:
+				rc = sw_l3_route_cmd(resp_mod, msgcmd, msgbuf, length);
+				break;
+				
+			case PUSH_EVENT_PON_LOS_ALARM_EVENT:	//added by YCM @20180630 for pon led
+					{
+						pon_led_status *p_pon_led;
+						p_pon_led = (pon_led_status *)msgbuf;
+						//print_debug("==>[switch] pon_id = %d, led_status = %d\n", p_pon_led->pon_id, p_pon_led->led_status);
+						phy_port = if_panel_to_sw(p_pon_led->pon_id + 1); 			
+						if(PON_LED_ON == p_pon_led->led_status){
+							//print_debug("==>[switch] pon_id = %d, PON_LED_ON!\n", p_pon_led->pon_id);
+							sw_gpon_port_led_linkstatus(phy_port, PON_LED_ON);
+						}
+						else if(PON_LED_OFF == p_pon_led->led_status){
+							//print_debug("==>[switch] pon_id = %d, PON_LED_OFF!\n", p_pon_led->pon_id);
+							sw_gpon_port_led_linkstatus(phy_port, PON_LED_OFF);
+						}
+			
+					}
+					break;//ended
+			case PUSH_EVENT_ALARM_SWITCH:
+					phy_port = geif_panel_to_sw(1);
+					{
+
+
+					}
+					break;
+                    
+        case CMD_SWITCH_L3_PPPOE_RELAY:  //Add by sammy@2018/11/29 for l3 pppoe relay
+            rc = sw_l3_pppoe_relay_cmd(resp_mod, msgcmd, msgbuf, length);			
+            break;
+		//added by bert.lee
+		case CMD_SWITCH_DHCP:
+			rc = sw_dhcp_cmd(resp_mod, msgcmd, msgbuf, length);	
+			break;
+		case CMD_SW_DHCP_PORT_CONFIG:
+			rc = sw_dhcpPortConfig_cmd(resp_mod, msgcmd, msgbuf, length);
+			break;
+      default:
+          for(i = 0; i < sizeof(g_switch_cmd)/sizeof(process_cmd);i++){
+              if(g_switch_cmd[i].cmd == msgcmd){
+                  rc = g_switch_cmd[i].func(resp_mod, msgcmd, msgbuf, length);
+                  break;
+              }
+          }
+          if(i == sizeof(g_switch_cmd)/sizeof(process_cmd))
+              rc = IPC_ERR_CMD_NOT_FOUND;
+          break;
+    }
+    
+    if(rc != RT_HAS_SEND_ACK)
+        ipc_ack_nomal(resp_mod, msgcmd, &rc);
+
+    return IPC_OK;
+}
+
+int switch_init(void)
+{
+	memset(&g_switch_data, 0x00, sizeof(g_switch_data));    
+	sw_port_param_init();
+
+	g_switch_data.mac_tab.age_time = DEFAULT_MAC_AGE_TIME;
+	msg_queue_create(&g_switch_data.rstp_packet_queue_id
+	            , MSG_SYS_Q_DEPTH_DEFAULT, MSG_SYS_Q_SIZE_DEFAULT);
+
+	msg_queue_create(&g_switch_data.imgp_mld_packet_queue_id
+	            , MSG_SYS_Q_DEPTH_DEFAULT, MSG_SYS_Q_SIZE_DEFAULT);
+    
+    //Add by sammy@2018/12/4 for L3 pppoe relay
+    msg_queue_create(&g_switch_data.pppoe_relay_packet_queue_id
+    , MSG_SYS_Q_DEPTH_DEFAULT, MSG_SYS_Q_SIZE_DEFAULT);
+	            
+	utils_get_sys_mac_address("eth0", &g_switch_data.eth0);	
+	utils_get_sys_mac_address("bcm0", &g_switch_data.bcm0);
+
+	sw_port_param_init();
+	
+  return RT_OK;
+}
+
+
+int switch_port_isolate(void)
+{
+    int pon_id = 0, ge_id = 0;
+    bcm_pbmp_t pbmp;
+	PRINT_LOG(PRINT_VAL, "switch_port_isolate...");
+
+    ForeachGeId(ge_id){
+        BCM_PBMP_PORT_ADD(pbmp, geif_panel_to_sw(ge_id));
+		
+    }
+    #ifdef PON_4_SUPPORT
+    ForeachPonId(pon_id){
+        bcm_port_egress_set(0, ponif_panel_to_sw(pon_id), 0, pbmp);
+    }
+    #endif
+	#if 0  //modified @bert.lee
+    #ifdef GPON_8_SUPPORT
+    ForeachPonId(pon_id){
+        bcm_port_egress_set(0, ponif_panel_to_sw(pon_id), 0, pbmp);
+    }
+	#endif
+    //if p2p open
+    //8022 dev0 --> dev1 
+    #endif
+    
+}
+
+int cs8022_manage_interface_init(void)
+{
+    int rv = 0;
+    bcm_pbmp_t pbmp, ubmp;
+    bcm_vlan_action_set_t action;   
+    u8_t command[64];
+    u16_t port = 0;
+
+    memset(command, 0x00, sizeof(command));
+    BCM_PBMP_CLEAR(ubmp);
+    BCM_PBMP_CLEAR(pbmp);
+    bcm_vlan_action_set_t_init(&action);
+    
+    rv = bcm_vlan_create(0, SW_RESRV_VLAN_FOR_PON_MNG);
+	if(rv)
+		print_err(" Error, Create vlan(%d) failed.", SW_RESRV_VLAN_FOR_PON_MNG);
+    #if 0
+    //BCM_PBMP_PORT_ADD(pbmp, SW_CPU_PORT);
+    //BCM_PBMP_PORT_ADD(pbmp, SW_8022_MANAGE_PORT);
+    //BCM_PBMP_PORT_ADD(ubmp, SW_8022_MANAGE_PORT);
+        print_debug("create msg:%s,pbmp.0:%x, pbmp.1:%x, ubm.0=%x"
+            , bcm_errmsg(rv), pbmp.pbits[0], pbmp.pbits[1], ubmp.pbits[0]);
+    pbmp.pbits[0]=  0x200;
+    ubmp.pbits[0] = 0x000;
+    rv = bcm_vlan_port_add(0, SW_RESRV_VLAN_FOR_PON_MNG, pbmp, ubmp);
+    if(rv){
+        print_debug("msg:%s,pbmp.0:%x, pbmp.1:%x, ubm.0=%x"
+           , bcm_errmsg(rv), pbmp.pbits[0], pbmp.pbits[1], ubmp.pbits[0]);
+    }
+    #endif
+    sh_process_command(0, "vlan add 4095 pbm=ge0,ge1,cpu ubm=ge0,ge1");
+    
+    sh_process_command(0, "pw start quiet");
+    #if 0
+    //bcm_port_ifilter_set(0,SW_8022_MANAGE_PORT,BCM_PORT_IFILTER_ON);
+    rv = bcm_vlan_control_port_set(0, SW_8022_MANAGE_PORT, bcmVlanTranslateEgressEnable, 1);
+    //rv = bcm_vlan_control_port_set(0, SW_8022_MANAGE_PORT, bcmVlanTranslateEgressMissDrop, 1);
+    rv = bcm_vlan_control_port_set(0, SW_8022_MANAGE_PORT, bcmVlanTranslateEgressMissUntaggedDrop, 1);
+    action.ot_outer = bcmVlanActionReplace;
+    action.new_outer_vlan = SW_RESRV_VLAN_FOR_PON_MNG;
+    bcm_vlan_translate_egress_action_add(0, SW_8022_MANAGE_PORT, SW_RESRV_VLAN_FOR_PON_MNG, 
+                                                     0, &action);
+    #endif
+    //pvid set
+    #if SYS_PON_PORT_MAX == 8
+
+	#if 0 //modified by lhua
+    bcm_port_untagged_vlan_set(0, SW_8022_MANAGE_PORT0, SW_RESRV_VLAN_FOR_PON_MNG);
+    bcm_port_untagged_vlan_set(0, SW_8022_MANAGE_PORT1, SW_RESRV_VLAN_FOR_PON_MNG);
+
+    rv = bcm_vlan_control_port_set(0, SW_8022_MANAGE_PORT0, bcmVlanTranslateEgressEnable, 1);
+    rv = bcm_vlan_control_port_set(0, SW_8022_MANAGE_PORT0, bcmVlanTranslateEgressMissUntaggedDrop, 1);
+    rv = bcm_vlan_control_port_set(0, SW_8022_MANAGE_PORT1, bcmVlanTranslateEgressEnable, 1);
+    rv = bcm_vlan_control_port_set(0, SW_8022_MANAGE_PORT1, bcmVlanTranslateEgressMissUntaggedDrop, 1);
+    action.ot_outer = bcmVlanActionDelete;
+    //action.new_outer_vlan = SW_RESRV_VLAN_FOR_PON_MNG;
+    bcm_vlan_translate_egress_action_add(0, SW_8022_MANAGE_PORT0, SW_RESRV_VLAN_FOR_PON_MNG, 
+                                                     0, &action);
+    bcm_vlan_translate_egress_action_add(0, SW_8022_MANAGE_PORT1, SW_RESRV_VLAN_FOR_PON_MNG,    	
+													0, &action);
+	#endif //if 0
+    #elif SYS_PON_PORT_MAX == 4
+    bcm_port_untagged_vlan_set(0, SW_8022_MANAGE_PORT, SW_RESRV_VLAN_FOR_PON_MNG);
+    #endif
+	
+    //bcm_port_discard_set(0, SW_8022_MANAGE_PORT, );
+
+	/*
+		rv = sw_pon_manage_port_knet_filter_init();
+    if(rv){
+        system("reboot");
+    }
+	*/
+	
+    //check packetwatcher
+	#if 0//Modified by Arno
+    /*set bcm0.4095 promisc and up*/
+    sprintf(command, "ifconfig bcm0.%d promisc up", SW_RESRV_VLAN_FOR_PON_MNG);
+    system(command);
+    #endif
+	
+    /*set all uplink port enable*/
+    ForeachGeId(port){
+        rv = bcm_port_enable_set(0, geif_panel_to_sw(port), TRUE);
+		if(rv)
+			print_err(" Error, Enable ge(%d) failed.", port);			
+    }
+	
+	return RT_OK;
+	
+	
+}
+
+
+
+void switch_led_init(void)
+{
+#if 0
+    const char *led_code="led prog 02 00 60 FC 12 C8 F8 05 28 60 FB 67 26 06 FC 80\
+ 			D2 16 74 02 06 F8 D2 05 75 1C 77 22 02 F8 42 00\
+ 			77 24 86 F8 3A 16 06 FB 67 3F 75 48 77 2E 28 32\
+ 			00 32 01 B7 97 75 4C 16 F8 CA 05 74 4C 77 48 06\
+ 			FB 12 A0 F8 15 1A 00 57 32 0F 87 57 32 0E 87 57";
+#endif
+#ifdef TSCH_TS8010
+	//sh_process_command(0, "led stop");
+
+	sh_process_command(0, "led load bcm56450-taishan.hex");
+	//sh_process_command(0, "led prog led_code");
+	sh_process_command(0, "led auto on");
+	sh_process_command(0, "led start");
+
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(200) 30");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(201) 28");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(202) 34");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(203) 33");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(204) 32");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(205) 27");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(206) 40");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(207) 39");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(208) 38");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(209) 37");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(210) 36");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(211) 35");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(212) 26");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(213) 25");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(214) 8");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(215) 7");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(216) 6");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(217) 5");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(217) 4");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(217) 3");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(217) 2");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(217) 1");
+	
+	sh_process_command(0, "m CMIC_LEDUP0_PORT_ORDER_REMAP_0_3 REMAP_PORT_3=28,REMAP_PORT_2=29,REMAP_PORT_1=30,REMAP_PORT_0=31");
+	sh_process_command(0, "m CMIC_LEDUP0_PORT_ORDER_REMAP_4_7 REMAP_PORT_7=27,REMAP_PORT_6=32,REMAP_PORT_5=33,REMAP_PORT_4=34");
+	sh_process_command(0, "m CMIC_LEDUP0_PORT_ORDER_REMAP_8_11 REMAP_PORT_9=39,REMAP_PORT_8=40,REMAP_PORT_11=26,REMAP_PORT_10=38");
+	sh_process_command(0, "m CMIC_LEDUP0_PORT_ORDER_REMAP_12_15 REMAP_PORT_15=0x19,REMAP_PORT_14=35,REMAP_PORT_13=36,REMAP_PORT_12=37");
+	sh_process_command(0, "m CMIC_LEDUP0_PORT_ORDER_REMAP_16_19 REMAP_PORT_19=0x15,REMAP_PORT_18=0x16,REMAP_PORT_17=0x17,REMAP_PORT_16=0x18");
+	sh_process_command(0, "m CMIC_LEDUP0_PORT_ORDER_REMAP_20_23 REMAP_PORT_23=0x11,REMAP_PORT_22=0x12,REMAP_PORT_21=0x13,REMAP_PORT_20=0x14");
+	sh_process_command(0, "m CMIC_LEDUP0_PORT_ORDER_REMAP_24_27 REMAP_PORT_27=0xd,REMAP_PORT_26=0xe,REMAP_PORT_25=0xf,REMAP_PORT_24=0x10");
+	sh_process_command(0, "m CMIC_LEDUP0_PORT_ORDER_REMAP_28_31 REMAP_PORT_31=9,REMAP_PORT_30=0xa,REMAP_PORT_29=0xb,REMAP_PORT_28=0xc");
+	sh_process_command(0, "m CMIC_LEDUP0_PORT_ORDER_REMAP_32_35 REMAP_PORT_35=5,REMAP_PORT_34=6,REMAP_PORT_33=7,REMAP_PORT_32=8");
+	sh_process_command(0, "m CMIC_LEDUP0_PORT_ORDER_REMAP_36_39 REMAP_PORT_39=1,REMAP_PORT_38=2,REMAP_PORT_37=3,REMAP_PORT_36=4");
+#elif TSCH_TS8008
+	sh_process_command(0, "led load bcm56465-taishan.hex");
+	//sh_process_command(0, "led prog led_code");
+	sh_process_command(0, "led auto on");
+	sh_process_command(0, "led start");
+	//XGE 1-2
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(200) 27");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(201) 25");
+	//GE 1-4
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(202) 24");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(203) 23");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(204) 22");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(205) 21");
+	//PON 1-8
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(206) 8");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(207) 7");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(208) 6");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(209) 5");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(210) 4");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(211) 3");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(212) 2");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(213) 1");
+	
+	sh_process_command(0, "m CMIC_LEDUP0_PORT_ORDER_REMAP_0_3 REMAP_PORT_3=0x19 REMAP_PORT_2=0x1a REMAP_PORT_1=0x1b REMAP_PORT_0=0x1c");
+	sh_process_command(0, "m CMIC_LEDUP0_PORT_ORDER_REMAP_4_7 REMAP_PORT_7=0x15 REMAP_PORT_6=0x16 REMAP_PORT_5=0x17 REMAP_PORT_4=0x18");
+	sh_process_command(0, "m CMIC_LEDUP0_PORT_ORDER_REMAP_8_11 REMAP_PORT_9=0x13 REMAP_PORT_8=0x14 REMAP_PORT_11=0x11 REMAP_PORT_10=0x12 ");
+	sh_process_command(0, "m CMIC_LEDUP0_PORT_ORDER_REMAP_12_15 REMAP_PORT_15=0xd REMAP_PORT_14=0xe REMAP_PORT_13=0xf REMAP_PORT_12=0x10 ");
+	sh_process_command(0, "m CMIC_LEDUP0_PORT_ORDER_REMAP_16_19 REMAP_PORT_19=0x9 REMAP_PORT_18=0xa REMAP_PORT_17=0xb REMAP_PORT_16=0xc ");
+	sh_process_command(0, "m CMIC_LEDUP0_PORT_ORDER_REMAP_20_23  REMAP_PORT_23=5 REMAP_PORT_22=6 REMAP_PORT_21=7 REMAP_PORT_20=8");
+	sh_process_command(0, "m CMIC_LEDUP0_PORT_ORDER_REMAP_24_27 REMAP_PORT_27=1 REMAP_PORT_26=2 REMAP_PORT_25=3 REMAP_PORT_24=4");
+#else  //default gpon_8
+	sh_process_command(0, "led load bcm56465-taishan.hex");
+	//sh_process_command(0, "led prog led_code");
+	sh_process_command(0, "led auto on");
+	sh_process_command(0, "led start");
+	//XGE 1-2
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(200) 27");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(201) 25");
+	//GE 1-4
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(202) 24");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(203) 23");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(204) 22");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(205) 21");
+	//PON 1-8
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(206) 8");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(207) 7");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(208) 6");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(209) 5");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(210) 4");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(211) 3");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(212) 2");
+	sh_process_command(0, "s CMIC_LEDUP0_DATA_RAM(213) 1");
+	
+	sh_process_command(0, "m CMIC_LEDUP0_PORT_ORDER_REMAP_0_3 REMAP_PORT_3=0x19 REMAP_PORT_2=0x1a REMAP_PORT_1=0x1b REMAP_PORT_0=0x1c");
+	sh_process_command(0, "m CMIC_LEDUP0_PORT_ORDER_REMAP_4_7 REMAP_PORT_7=0x15 REMAP_PORT_6=0x16 REMAP_PORT_5=0x17 REMAP_PORT_4=0x18");
+	sh_process_command(0, "m CMIC_LEDUP0_PORT_ORDER_REMAP_8_11 REMAP_PORT_9=0x13 REMAP_PORT_8=0x14 REMAP_PORT_11=0x11 REMAP_PORT_10=0x12 ");
+	sh_process_command(0, "m CMIC_LEDUP0_PORT_ORDER_REMAP_12_15 REMAP_PORT_15=0xd REMAP_PORT_14=0xe REMAP_PORT_13=0xf REMAP_PORT_12=0x10 ");
+	sh_process_command(0, "m CMIC_LEDUP0_PORT_ORDER_REMAP_16_19 REMAP_PORT_19=0x9 REMAP_PORT_18=0xa REMAP_PORT_17=0xb REMAP_PORT_16=0xc ");
+	sh_process_command(0, "m CMIC_LEDUP0_PORT_ORDER_REMAP_20_23  REMAP_PORT_23=5 REMAP_PORT_22=6 REMAP_PORT_21=7 REMAP_PORT_20=8");
+	sh_process_command(0, "m CMIC_LEDUP0_PORT_ORDER_REMAP_24_27 REMAP_PORT_27=1 REMAP_PORT_26=2 REMAP_PORT_25=3 REMAP_PORT_24=4");
+#endif
+	    
+}
+
+//#define SW_PROTOCOL_DEBUG
+
+void sw_dump_packet(bcm_pkt_t *pkt)
+{
+    int i, j=0;
+    u8_t *pkt_data = (u8_t *)pkt->_pkt_data.data; 
+
+    //#ifdef SW_PROTOCOL_DEBUG
+    //Modefine by sammy@2018/7/5
+    //for(i=0; i<pkt->pkt_data->len; i++){
+    for(i=0; i<BCM_PKT_IEEE_LEN(pkt); i++){    
+        j++;
+        printf("%02x ", *pkt_data);
+        pkt_data++;
+        
+        if(j>=16){
+            printf("\r\n");
+            j=0;
+        }
+    }
+    //#endif
+}
+
+int igmp_common_queue_receive(unsigned char *igmp_data, unsigned int *igmp_size, igmp_data_info_entry *igmp_info)
+{
+    sw_packet_msg *msg = NULL;
+    int real_len;
+
+    int i,j,rv; //Add by sammy@2018/7/3
+    
+    if(!igmp_info || !igmp_data || !igmp_size){
+        return -1;
+    }
+    rv = msg_q_rcv(sw_get_igmp_mld_queue_id(), &msg, 0, &real_len);
+    if(rv || NULL == msg){
+        *igmp_size = 0;
+        return *igmp_size;
+    }
+    //Add by sammy@2018/7/3
+#ifdef SW_PROTOCOL_DEBUG  
+    print_debug("sw_get_igmp_mld_queue_id = %d, real_len=%d",  sw_get_igmp_mld_queue_id(), real_len);
+    print_debug("msg.type = %d, msg.port = %d, msg.trunk = %d, msg.vlan_id = %d, msg.inner_vlan_id = %d, msg.len = %d, msg.no_vlan_tag = %d ",
+                    msg->type, msg->port, msg->trunk, msg->vlan_id, msg->inner_vlan_id, msg->len, msg->no_vlan_tag);
+
+#endif
+        
+#if 1
+    if(SW_PKT_PROTOCOL_TYPE_IGMP ==  msg->type){
+        memcpy(igmp_data, msg->msg, msg->len);
+        *igmp_size = msg->len;
+        
+        igmp_info->outer_vlan = msg->vlan_id;
+        igmp_info->inner_vlan = msg->inner_vlan_id;
+        igmp_info->phy_port = msg->port;
+        igmp_info->trunk = msg->trunk;  
+        
+        //Add by sammy@2018/7/4 for free msg mem
+        pfree(msg);
+        msg = NULL;  
+        
+        return *igmp_size;
+    }else{
+        pfree(msg);
+        msg = NULL;  
+        *igmp_size = 0;
+        return *igmp_size;    
+    }
+#endif
+}
+int  ts_checkPkt(bcm_pkt_t *pkt)
+{
+	u8_t *pkt_data = (u8_t *)pkt->_pkt_data.data; 
+	int offset_len = 0;
+	ts_DhcpPacketHandle dhcpPKT;
+	unsigned short  ether_type, uSport,uDport;
+	unsigned int 	dhcpCookie;
+	unsigned char   pkt_pro;
+	int rc = TS_DHCP_PKT_OK;
+	ts_uint8 dstMac[6] = {0};
+	ts_uint8 systemMac[6] = {0};
+	
+	memset(&dhcpPKT,0,sizeof(ts_DhcpPacketHandle));
+	
+	/*DMAC+SMAC*/
+	offset_len = offset_len + sizeof(ts_dhcpPktSrcDstMac);
+	
+	if( pkt_data[offset_len] == 0x92 && pkt_data[offset_len+1] == 0x00)
+	{
+		/*gemvid*/
+		offset_len = offset_len + sizeof(ts_dhcpPktGemIDTpid);
+	}
+
+	if( pkt_data[offset_len+0] == 0x81 && pkt_data[offset_len+1] == 0x00)
+	{
+		//svid
+		offset_len = offset_len + sizeof(ts_dhcpPktTagSVid);
+		if( pkt_data[0+offset_len] == 0x81 && pkt_data[1+offset_len] == 0x00 )
+		{
+			offset_len = offset_len + sizeof(ts_dhcpPktTagCVid);
+		}
+	}
+
+	/*ts_dhcpPktETypeNetPro*/
+	//dhcpPKT.etherType = (unsigned short *)(pkt_data+offset_len);
+	ether_type 	= ((pkt_data[offset_len]<<8)&0xff00) | (pkt_data[offset_len+1]&0xff);
+	//printf("==>ether_type(0x%x)\r\n",ether_type);
+	//pkt_data = pkt_data + sizeof(ts_dhcpPktETypeNetPro);
+	print_debug("ether_type(%04x), Dmac(%02x:%02x:%02x:%02x:%02x:%02x)\r\n",ether_type,pkt_data[0],pkt_data[1],pkt_data[2],pkt_data[3],pkt_data[4],pkt_data[5]);
+	switch(ether_type)
+	{
+		case TS_ETHER_TYPE_IPV4:
+			dhcpPKT.etype = (ts_dhcpPktETypeNetPro *)(pkt_data+offset_len);
+			pkt_pro = dhcpPKT.etype->eth_protocolId;  //TS_ETHER_UDP_PROTOCOL
+			offset_len = offset_len + sizeof(ts_dhcpPktETypeNetPro);
+
+			//printf("==>pkt_pro(%d)\r\n",pkt_pro);
+			dhcpPKT.UproData = (ts_dhcpPktUserDataPro *)(pkt_data+offset_len);
+			uSport = ntohs(dhcpPKT.UproData->uSport);
+			uDport = ntohs(dhcpPKT.UproData->uDport);
+			
+			//printf("==>pkt_Lport(s:%04x,d:%04x)\r\n",uSport,uDport);
+			
+			offset_len = offset_len + sizeof(ts_dhcpPktUserDataPro);
+
+			//ts_DhcpbootstrapProtocol
+			dhcpPKT.bootp = (ts_DhcpbootstrapProtocol *)(pkt_data+offset_len);
+			dhcpCookie = ntohl(dhcpPKT.bootp->cookieID);
+			print_debug("cookieID(%08x)\r\n",dhcpCookie);
+
+			if( pkt_pro == TS_ETHER_UDP_PROTOCOL && 
+				(uSport == 0x0043 || uSport == 0x0044) &&
+				(uDport==0x0043 || uDport==0x0044) )
+			{
+				rc = ts_DhcpV4PktformSwitchRx(pkt);
+				if( rc != TS_DHCP_PKT_OK )
+				{
+					print_debug("Warning: return(%d)",rc);
+					return rc;
+				}
+			}
+			break;
+		case TS_ETHER_TYPE_IPV6:
+			if( pkt_data[0] == 0x33 && pkt_data[1] == 0x33 )
+			{
+				rc = ts_igmpMldHandler(pkt);
+				if( rc != TS_DHCP_PKT_OK )
+				{
+					print_debug("Warning: [ts_igmpMldHandler()] return(%d)",rc);
+					return rc;
+				}
+			}
+			return TS_DHCP_PKT_OK;
+			break;
+		case TS_ETHER_TYPE_ARP:
+			#if 0
+			#if 0
+			rc = ts_ArpPktformSwitchRx(pkt);
+			if( rc != TS_DHCP_PKT_OK )
+			{
+				print_debug("Warning: ts_ArpPktformSwitchRx rc(%d)",__func__,__LINE__,rc);
+				return rc;
+			}
+			#endif
+			ts_MacaddressTranslate(pkt_data, dstMac);
+			print_debug("dstMac(%02x:%02x:%02x:%02x:%02x:%02x) ",dstMac[0],dstMac[1],dstMac[2],dstMac[3],dstMac[4],dstMac[5]);
+			ts_sysHWAddrGet("eth0",systemMac);
+			print_debug("systemMac(%02x:%02x:%02x:%02x:%02x:%02x) ",systemMac[0],systemMac[1],systemMac[2],systemMac[3],systemMac[4],systemMac[5]);
+			if( systemMac[0] == dstMac[0] && 
+				systemMac[1] == dstMac[1] &&
+				systemMac[2] == dstMac[2]  &&
+				systemMac[3] == dstMac[3] &&
+				systemMac[4] == dstMac[4] &&
+				systemMac[5] == dstMac[5] )
+			{
+				ts_dmacArpPktformSwRx(pkt_data);
+			}
+			#endif
+			break;
+		default:
+			return TS_DHCP_PKT_OK;
+	}
+	//ts_dhcpPktUserDataPro
+	
+
+	
+	return TS_DHCP_PKT_OK;
+}
+
+bcm_rx_t  sw_protocol_packet_handle(int unit, bcm_pkt_t *pkt, void *cookie)
+{
+    sw_packet_msg *msg = NULL;
+    int i, rv;
+    struct msg_igmp_mld_t msg_igmp;
+    unsigned short data_len;
+
+    u8_t *pkt_data = (u8_t *)pkt->_pkt_data.data; 
+    #ifdef SW_PROTOCOL_DEBUG //Add by sammy@2018/7/4 for control debug printf
+    print_debug("sw_protocol_packet_handle"); //Added by King Zhu@20180616
+    #endif
+
+#if 1 //modified by bert.lee
+    if (pkt && pkt->blk_count
+        && pkt->pkt_data[0].data[0] == 0x01
+        && pkt->pkt_data[0].data[1] == 0x00
+        && pkt->pkt_data[0].data[2] == 0x5e)
+#else
+	if ((pkt && pkt->blk_count) && 
+		 ((pkt->pkt_data[0].data[0] == 0x01 && pkt->pkt_data[0].data[1] == 0x00 && pkt->pkt_data[0].data[2] == 0x5e) ||
+		 	(pkt->pkt_data[0].data[0] == 0x33 && pkt->pkt_data[0].data[1] == 0x33 )))
+#endif
+    {
+        #ifdef SW_PROTOCOL_DEBUG //Add by sammy@2018/7/4 for control debug printf
+        print_debug("[IGMP PKT RX] srcport:%d dstmac:%02x:%02x:%02x:%02x:%02x:%02x    srcmac:%02x:%02x:%02x:%02x:%02x:%02x  vlan:%-5d ",\
+                pkt->src_port,pkt_data[0],pkt_data[1],pkt_data[2],pkt_data[3],pkt_data[4],pkt_data[5]
+                ,pkt_data[6],pkt_data[7],pkt_data[8],pkt_data[9],pkt_data[10],pkt_data[11],\
+                ((pkt_data[14]<<8)|pkt_data[15]));
+        #endif
+        //sw_dump_packet(pkt);
+
+        #if 0
+        data_len = sizeof(struct msg_igmp_mld_t);
+        
+        memset(&msg_igmp, 0x00, data_len);
+        msg_igmp.msg_len = sizeof(bcm_pkt_t);
+        msg_igmp.msg_type = IGMP_MLD_MSG_TYPE;
+        if(msg_igmp.msg_len<=MAX_IGMP_MLD_SIZE){
+            memcpy(msg_igmp.msg_data, (void*)&pkt, sizeof(bcm_pkt_t));
+        }else{
+            memcpy(msg_igmp.msg_data, (void*)&pkt, MAX_IGMP_MLD_SIZE);
+        }
+        
+        if(msgsnd(g_sw_igmp_mld_msgid, &msg_igmp, data_len-sizeof(msg_igmp.msg_type), 0) == -1)  
+        {  
+            fprintf(stderr, "msgsnd failed\r\n");  
+        } 
+        #endif
+        msg = pmalloc(sizeof(sw_packet_msg));
+        if(!msg){
+            print_err(" Error, rstp recv: pmalloc memory failed.");
+            return BCM_RX_HANDLED;
+        }
+        memset(msg, 0x00, sizeof(sw_packet_msg));
+        msg->type = SW_PKT_PROTOCOL_TYPE_IGMP;
+        if (pkt->src_trunk != -1) 
+            msg->port = (pkt->src_trunk + 1); //?trunk not supported now, 20170418
+        else
+            msg->port = pkt->src_port;
+
+        msg->no_vlan_tag = BCM_PKT_NO_VLAN_TAG(pkt);
+        msg->vlan_id = BCM_PKT_VLAN_ID(pkt);
+        msg->inner_vlan_id = pkt->inner_vlan;
+        msg->len = BCM_PKT_IEEE_LEN(pkt);
+
+        memcpy(&msg->msg, BCM_PKT_IEEE(pkt), MIN(BCM_PKT_IEEE_LEN(pkt), SW_PKT_PROTOCOL_MSG_LEN));
+        #ifdef SW_PROTOCOL_DEBUG //Add by sammy@2018/7/4 for control debug printf
+        print_debug("==> msg no_vlan_tag = %d,  vlan_id = %d, inner_vlan_id = %d, len =%d port =%d,  type =%d, trunk =%d ",
+                msg->no_vlan_tag,  msg->vlan_id, msg->inner_vlan_id, msg->len, msg->port,  msg->type, msg->trunk);
+            
+        print_debug("[IGMP PKT RX] srcport:%d dstmac:%02x:%02x:%02x:%02x:%02x:%02x    srcmac:%02x:%02x:%02x:%02x:%02x:%02x  vlan:%-5d ",\
+                pkt->src_port,pkt_data[0],pkt_data[1],pkt_data[2],pkt_data[3],pkt_data[4],pkt_data[5]
+                ,pkt_data[6],pkt_data[7],pkt_data[8],pkt_data[9],pkt_data[10],pkt_data[11],\
+                ((pkt_data[14]<<8)|pkt_data[15]));
+
+        i = sw_get_igmp_mld_queue_id();
+        print_debug("sw_get_ igmp_mld_queue_id = %d ",i);
+        printf("\r\n\r\n\r\n");
+        #endif
+
+        //rv = msg_q_send(sw_get_igmp_mld_queue_id(), &msg, sizeof(sw_packet_msg)-sizeof(u32_t));
+        rv = msg_q_send(sw_get_igmp_mld_queue_id(), &msg, 0);
+        if(rv){
+            print_err(" Error, msg_q_send ret = %d ",rv);
+        }        
+
+        //msg_q_send(sw_get_imgp_mld_queue_id(), &msg, sizeof(u32_t));
+
+        return BCM_RX_HANDLED;
+    }
+
+    //rstp packet
+    if (pkt && pkt->blk_count
+        && pkt->pkt_data[0].data[0] == 0x01
+        && pkt->pkt_data[0].data[1] == 0x80
+        && pkt->pkt_data[0].data[2] == 0xC2
+        && pkt->pkt_data[0].data[3] == 0x00
+        && pkt->pkt_data[0].data[4] == 0x00
+        && pkt->pkt_data[0].data[5] == 0x00)
+        {
+        //DISCARD RSTP Pkt from pon port
+        if (if_sw_to_panel(pkt->src_port) <= SYS_PON_PORT_MAX) 
+            return BCM_RX_HANDLED;
+		//print_err("%s[%d],dump rstp packet:\n",__func__,__LINE__);
+		//sw_dump_packet(pkt);	//Added by Anthony@20180803
+        msg = pmalloc(sizeof(sw_packet_msg));
+        if(!msg){
+           print_err(" Error, rstp recv: pmalloc memory failed.");
+            return BCM_RX_HANDLED;
+        }
+        memset(msg, 0x00, sizeof(sw_packet_msg));
+        msg->type = SW_PKT_PROTOCOL_TYPE_RSTP;
+        if (pkt->src_trunk != -1) 
+            msg->port = (pkt->src_trunk + 1); //?trunk not supported now, 20170418
+        else
+            msg->port = pkt->src_port;
+        msg->no_vlan_tag = BCM_PKT_NO_VLAN_TAG(pkt);
+        msg->vlan_id = BCM_PKT_VLAN_ID(pkt);
+        msg->len = BCM_PKT_IEEE_LEN(pkt);
+        memcpy(msg->msg, BCM_PKT_IEEE(pkt), MIN(BCM_PKT_IEEE_LEN(pkt), SW_PKT_PROTOCOL_MSG_LEN));
+		/**
+		print_debug("[RSTP PKT RX] srcport:%d dstmac:%02x:%02x:%02x:%02x:%02x:%02x    srcmac:%02x:%02x:%02x:%02x:%02x:%02x  vlan:%-5d ",\
+                pkt->src_port,pkt_data[0],pkt_data[1],pkt_data[2],pkt_data[3],pkt_data[4],pkt_data[5]
+                ,pkt_data[6],pkt_data[7],pkt_data[8],pkt_data[9],pkt_data[10],pkt_data[11],\
+                ((pkt_data[14]<<8)|pkt_data[15]));
+        **/
+        msg_q_send(sw_get_rstp_queue_id(), &msg, sizeof(u32_t));
+    }
+
+    //L3 PPPOE relay
+    if (
+        (pkt && pkt->blk_count
+        && pkt->pkt_data[0].data[12] == 0x88
+        && pkt->pkt_data[0].data[13] == 0x63)
+        ||
+        (pkt && pkt->blk_count
+        && pkt->pkt_data[0].data[12] == 0x81
+        && pkt->pkt_data[0].data[13] == 0x00
+        && pkt->pkt_data[0].data[16] == 0x88
+        && pkt->pkt_data[0].data[17] == 0x63)
+        ||
+        (pkt && pkt->blk_count
+        && pkt->pkt_data[0].data[16] == 0x81
+        && pkt->pkt_data[0].data[17] == 0x00
+        && pkt->pkt_data[0].data[20] == 0x88
+        && pkt->pkt_data[0].data[21] == 0x63)
+        ||
+        (pkt && pkt->blk_count
+        && pkt->pkt_data[0].data[20] == 0x81
+        && pkt->pkt_data[0].data[21] == 0x00
+        && pkt->pkt_data[0].data[24] == 0x88
+        && pkt->pkt_data[0].data[25] == 0x63))
+    {
+        printf("Debug, start pppoe;\r\n");
+        sw_dump_packet(pkt);
+        printf("Debug, end pppoe;\r\n");
+
+        msg = pmalloc(sizeof(sw_packet_msg));
+        if(!msg){
+           print_err(" Error, rstp recv: pmalloc memory failed.");
+            return BCM_RX_HANDLED;
+        }
+        memset(msg, 0x00, sizeof(sw_packet_msg));
+        msg->type = SW_PKT_PROTOCOL_TYPE_L3_PPPOE_RELAY;
+        if (pkt->src_trunk != -1) 
+            msg->port = (pkt->src_trunk + 1); //?trunk not supported now, 20170418
+        else
+        msg->port = pkt->src_port;
+        msg->no_vlan_tag = BCM_PKT_NO_VLAN_TAG(pkt);
+        msg->vlan_id = BCM_PKT_VLAN_ID(pkt);
+        msg->len = BCM_PKT_IEEE_LEN(pkt);
+        memcpy(msg->msg, BCM_PKT_IEEE(pkt), MIN(BCM_PKT_IEEE_LEN(pkt), SW_PKT_PROTOCOL_MSG_LEN));
+
+        print_debug("[PPPOE_RELAY PKT RX] srcport:%d dstmac:%02x:%02x:%02x:%02x:%02x:%02x    srcmac:%02x:%02x:%02x:%02x:%02x:%02x  vlan:%-5d ",\
+                pkt->src_port,pkt_data[0],pkt_data[1],pkt_data[2],pkt_data[3],pkt_data[4],pkt_data[5]
+                ,pkt_data[6],pkt_data[7],pkt_data[8],pkt_data[9],pkt_data[10],pkt_data[11],\
+                ((pkt_data[14]<<8)|pkt_data[15]));
+        print_debug("queue_id = %d \r\n",sw_get_pppoe_relay_queue_id());
+        rv = msg_q_send(sw_get_pppoe_relay_queue_id(), &msg, sizeof(u32_t));
+        if(RT_OK != rv){
+            print_err("Error : msg_q_send sw_get_pppoe_relay_queue_id fail!\r\n");
+        }
+    }
+
+     ts_checkPkt(pkt);  
+    return BCM_RX_HANDLED;
+}
+
+STATIC int sw_init_rx_api(int unit)
+{
+    int r;
+
+    if (bcm_rx_active(unit)) {
+        print_err("RX is already running\r\n");
+        return -1;
+    }
+
+    if (pw_running(unit)) {
+        print_err("rxmon: Error: Cannot start RX with packetwatcher running\r\n");
+        return -1;
+    }
+
+    if ((r = bcm_rx_start(unit, &g_rx_cfg)) < 0) {
+        print_err("rxmon: Error: Cannot start RX: %s.\r\n", bcm_errmsg(r));
+        return -1;
+    }
+
+    return 0;
+}
+
+
+int switch_igmp_mld_parameter_init(void)
+{
+    key_t key;
+
+    key = ftok("/lib/libm-0.9.33.2.so",'6');
+    if(key == -1)  
+    {  
+        return -1;  
+    }
+    
+    g_sw_igmp_mld_msgid = msgget((key_t)key, 0666 | IPC_CREAT);  
+    if(g_sw_igmp_mld_msgid == -1)  
+    {  
+        return -2;  
+    }
+
+    return BCM_E_NONE;  
+}
+
+int switch_hardware_init(void)
+{
+    int rv=RT_OK; 
+
+    //rv= switch_igmp_mld_parameter_init();
+    //if(rv != BCM_E_NONE){
+    //    print_err("switch_igmp_mld_parameter_init failed[%d].\n", rv);
+    //    return rv;
+    //}
+    /*Modefine by sammy@2018/8/8
+    rv = bcm_switch_control_set(0, bcmSwitchIgmpPktToCpu, ENABLE);
+    if(rv !=BCM_E_NONE){
+        print_err("failed[%d].", rv);
+        return rv;
+    }
+    */
+    rv = pw_stop(0, 0);
+    if(rv !=BCM_E_NONE){
+        print_err("pw_stop failed[%d].", rv);
+        return rv;
+    }
+
+#if 0
+    rv = pw_start(0, 0);
+    if(rv !=BCM_E_NONE){
+        print_err("pw_start failed[%d].\r\n", rv);
+        return rv;
+    }
+#endif
+    
+    if(bcm_rx_init(0)!=BCM_E_NONE)
+    {
+        print_err("bcm_rx_init failed.\n");
+        return RT_ERR;
+    }
+
+    //bcm_l2_cache_set
+    /*Modefine by sammy@2018/8/8
+    //Added by Sammy Nee@20180726 for L2 MCAST
+    sh_process_command(0, "ipmc detach");
+    */
+    if (bcm_rx_register(0, "RX packet", sw_protocol_packet_handle, 100, NULL, BCM_RCO_F_ALL_COS)!=BCM_E_NONE)
+    {
+        print_err("register packet recieve process handler failed.\r\n");
+        return RT_ERR;
+    }
+
+    if(sw_init_rx_api(0)!=BCM_E_NONE)
+    {
+        print_err("sw_init_rx_api failed.\r\n");
+        return RT_ERR;
+    }
+
+    //print_debug("register packet recieve process handler OK.\n");
+    
+    return RT_OK;
+}
+
+
+int switch_pon_port_init(void)
+{
+    int port_id = 0;
+    u32_t  physical_port_id = 0;
+    int rv = 0;
+    ForeachPonId(port_id){
+        physical_port_id = ponif_panel_to_sw(port_id);
+        if(rv = bcm_port_autoneg_set(0, physical_port_id, 0) < 0) {
+            print_err("Failed to set autoneg to false[%d/%d].", port_id, physical_port_id);
+            return rv;
+        }
+
+        if( (rv = bcm_port_speed_set(0, physical_port_id, 2500)) < 0 ||
+            (rv = bcm_port_duplex_set(0, physical_port_id, 1)) < 0 ) {
+            printf("Failed to set speed/duplex.\r\n");
+            return rv;
+        }
+        if(rv = bcm_port_pause_set(0, physical_port_id, 0, 0) < 0) {
+            printf("Failed to set tx/rx pause to false.");
+            return rv;
+        }
+		
+        bcm_port_ifilter_set(0,physical_port_id,BCM_PORT_IFILTER_ON);
+    }
+	
+    ForeachGeId(port_id){
+        physical_port_id = geif_panel_to_sw(port_id);
+        bcm_port_ifilter_set(0,physical_port_id,BCM_PORT_IFILTER_ON);
+    }
+}
+
+#ifdef TSCH_T8010  //Modified by lhua @20181015
+
+#elif TSCH_T8008
+//added by lhua @20180917
+#define TS_SWITCH_CFG_CONFIG_BUF_22	 "port xe0-xe2 lanes 1"
+//#define TS_SWITCH_CFG_CONFIG_BUF_23	 "port ge8-ge11 lb=phy"
+//#define TS_SWITCH_CFG_CONFIG_BUF_24	 "tx 1 pbm=ge8"
+//#define TS_SWITCH_CFG_CONFIG_BUF_25	 "pw start quiet"
+#define TS_SWITCH_CFG_CONFIG_BUF_26	 "port ge8-ge11 an=1"
+#define TS_SWITCH_CFG_CONFIG_BUF_27	 "port ge8-ge11 lb=none"
+#else  //default gpon_8
+#define TS_SWITCH_CFG_CONFIG_BUF_22	 "port xe0-xe2 lanes 1"
+#define TS_SWITCH_CFG_CONFIG_BUF_26	 "port ge8-ge11 an=1"
+#define TS_SWITCH_CFG_CONFIG_BUF_27	 "port ge8-ge11 lb=none"
+#endif
+void bcm_switch_port_cfg_init(void)
+{
+	#if 0
+	sh_process_command(0, "config clear");
+	sh_process_command(0, "config add bcm5645x_config=8");
+	sh_process_command(0, "config add xgxs_tx_lane_map_28=0x3120");
+	sh_process_command(0, "config add xgxs_rx_lane_map_28=0x3120");
+	sh_process_command(0, "config add portgroup_25=4");
+	sh_process_command(0, "config add portgroup_26=4");
+	sh_process_command(0, "config add port_phy_addr_32=0x2");
+	sh_process_command(0, "config add portgroup_27=4");
+	sh_process_command(0, "config add port_phy_addr_33=0x3");
+	sh_process_command(0, "config add portgroup_28=2");
+	sh_process_command(0, "config add port_phy_addr_34=0x4");
+	sh_process_command(0, "config add port_phy_addr_27=0x1");
+	sh_process_command(0, "config add port_phy_addr_1=0xff");
+	sh_process_command(0, "config add port_phy_addr_2=0xff");
+	sh_process_command(0, "config add port_phy_addr_3=0xff");
+	sh_process_command(0, "config add phy_automedium_ge10=1");
+	sh_process_command(0, "config add port_phy_addr_4=0xff");
+	sh_process_command(0, "config add phy_automedium_ge11=1");
+	sh_process_command(0, "config add port_phy_addr_5=0xff");
+	sh_process_command(0, "config add phy_automedium_ge12=1");
+	sh_process_command(0, "config add port_phy_addr_6=0xff");
+	sh_process_command(0, "config add phy_automedium_ge13=1");
+	sh_process_command(0, "config add port_phy_addr_7=0xff");
+	sh_process_command(0, "config add port_phy_addr_8=0xff");
+	sh_process_command(0, "config add phy_port_primary_and_offset_32=0x0101");
+	sh_process_command(0, "config add phy_port_primary_and_offset_33=0x0102");
+	sh_process_command(0, "config add phy_port_primary_and_offset_34=0x0103");
+	sh_process_command(0, "config add phy_port_primary_and_offset_27=0x0100");
+	time_wait(1000);
+	
+	sh_process_command(0, "init all");	
+	#endif
+	#ifdef TSCH_TS8010 //Modified by lhua @20181015  
+	//modified by lhua
+	time_wait(2000);
+	sh_process_command(0, "port hg0 encap=ieee");
+	time_wait(2000);
+
+	sh_process_command(0, "port xe0 lanes 4");
+	time_wait(2000);
+	
+	sh_process_command(0, "port xe0 lanes 2");
+	time_wait(2000);
+	
+	sh_process_command(0, "port ge0-ge9 an=0 speed=2500 fd=t");
+	time_wait(1000);
+	
+	sh_process_command(0, "port ge14-ge19 an=0 speed=2500 fd=t");
+	time_wait(1000);
+	
+
+	sh_process_command(0, "phy ge10-ge13 0 0x1140 ");
+	#elif TSCH_TS8008
+	//printf("bcm_switch_port_cfg_init...\r\n");
+	time_wait(1000);
+	#if 0 //modified by lhua for xe1-xe2 configuration
+	sh_process_command(0, TS_SWITCH_CFG_CONFIG_BUF_22);
+	#else
+	sh_process_command(0, TS_SWITCH_CFG_CONFIG_BUF_22);
+	time_wait(1000);
+	#endif
+	time_wait(1000);
+	//sh_process_command(0, TS_SWITCH_CFG_CONFIG_BUF_23);
+	//time_wait(1000);	
+	//sh_process_command(0, TS_SWITCH_CFG_CONFIG_BUF_24);
+	//time_wait(1000);
+	//sh_process_command(0, TS_SWITCH_CFG_CONFIG_BUF_25);
+	//time_wait(1000);
+	sh_process_command(0,  TS_SWITCH_CFG_CONFIG_BUF_26);
+	time_wait(1000);
+	
+	sh_process_command(0, TS_SWITCH_CFG_CONFIG_BUF_27);
+	time_wait(1000);
+	sh_process_command(0, "port xe0 an=0 speed=10000 fd=t if=xfi");   // port xe an=0 speed=10000 if=sfi
+	time_wait(1000);
+	sh_process_command(0, "port xe1 an=0 speed=10000 fd=t if=xfi");
+	#else  /*default use gpon_8 configuration*/
+	printf("bcm_switch_port_cfg_init...\r\n");
+	time_wait(1000);
+	#if 0 //modified by lhua for xe1-xe2 configuration
+	sh_process_command(0, TS_SWITCH_CFG_CONFIG_BUF_22);
+	#else
+	sh_process_command(0, TS_SWITCH_CFG_CONFIG_BUF_22);
+	time_wait(1000);
+	#endif
+	time_wait(1000);
+	//sh_process_command(0, TS_SWITCH_CFG_CONFIG_BUF_23);
+	//time_wait(1000);	
+	//sh_process_command(0, TS_SWITCH_CFG_CONFIG_BUF_24);
+	//time_wait(1000);
+	//sh_process_command(0, TS_SWITCH_CFG_CONFIG_BUF_25);
+	//time_wait(1000);
+	sh_process_command(0,  TS_SWITCH_CFG_CONFIG_BUF_26);
+	time_wait(1000);
+	
+	sh_process_command(0, TS_SWITCH_CFG_CONFIG_BUF_27);
+	time_wait(1000);
+	sh_process_command(0, "port xe0 an=0 speed=10000 fd=t if=xfi");   // port xe an=0 speed=10000 if=sfi
+	time_wait(1000);
+	sh_process_command(0, "port xe1 an=0 speed=10000 fd=t if=xfi");	
+	#endif
+
+	//sh_process_command(0, "phy ge10-ge13 0 0x1140");
+
+	//sh_process_command(0, "ps");
+
+
+}
+
+
+int sw_lltag_conf_set(int unit, int lltagTpid, int noLltagDrop2cpu, int lltagDrop2cpu)
+{
+    int rv = 0;
+    
+    rv += bcm_switch_control_set(unit, bcmSwitchSubportPktTagEthertype, lltagTpid);
+    rv += bcm_switch_control_set(unit, bcmSwitchSubportPktTagToCpu, noLltagDrop2cpu);
+    rv += bcm_switch_control_set(unit, bcmSwitchNonSubportPktTagToCpu, lltagDrop2cpu);    
+
+	if(rv)
+    	print_err(" Error, rv = %d", rv);
+
+    return rv;
+}
+
+int sw_port_tpid_set(int unit, bcm_port_t port, unsigned short oTpid, unsigned short iTpid) 
+{
+    int rv = 0;
+
+    rv  +=  bcm_port_tpid_set(unit, port, oTpid);
+    rv  +=  bcm_port_inner_tpid_set(unit, port, iTpid);
+	if(rv)
+    	print_err(" Error, rv = %d port:%d", rv, port);
+
+    return rv;
+}
+
+int sw_port_vt_key_set(int unit, int port, bcm_vlan_translate_key_t firstKey, bcm_vlan_translate_key_t secondKey)
+{
+    int rv = 0;
+    
+    rv  +=  bcm_vlan_control_port_set(unit, port, bcmVlanPortTranslateKeyFirst, firstKey);   
+    rv  +=  bcm_vlan_control_port_set(unit, port, bcmVlanPortTranslateKeySecond, secondKey);   
+
+	if(rv)
+    	print_err(" Error, rv = %d port:%d", rv, port);
+
+    return rv;
+}
+
+
+int pon_ge_xge_tpid_init()
+{
+	int rv = 0;
+	int unit = 0;
+	int uni = 0, nni = 0;
+	bcm_gport_t guni, gnni;
+	bcm_port_t port_id;
+	
+	ForeachAllPort(port_id){
+		if(port_id >= SYS_PON_PORT_MIN
+			&& port_id <= SYS_PON_PORT_MAX){
+			uni = if_panel_to_sw(port_id);//PON
+			BCM_GPORT_LOCAL_SET(guni, uni);
+			
+			PRINT_LOG(PRINT_VAL, "port_id=%d uni=%d, guni=%x", port_id, uni, guni);
+			rv += sw_lltag_conf_set(unit, 0x9200, 1, 1);
+			rv += sw_port_tpid_set(unit, guni, 0x8100, 0x88a8);
+			if(rv)
+				print_err(" Error, port tpid init faield. (%d)", port_id);
+			
+			rv = sw_port_vt_key_set(unit, guni, bcmVlanTranslateKeyPortPonTunnel, bcmVlanTranslateKeyPortPonTunnelOuter);
+			rv += bcm_vlan_control_port_set(unit, guni, bcmVlanTranslateIngressEnable, 1);
+			rv += bcm_vlan_control_port_set(unit, guni, bcmVlanTranslateEgressEnable, 1);
+			rv += bcm_vlan_control_port_set(unit, guni, bcmVlanTranslateEgressMissDrop, 0);
+			
+			rv += bcm_switch_control_port_set(unit, guni, bcmSwitchL3EgressMode, 1);
+			if(rv)
+				print_err(" Error, control set failed. (%d)", port_id);
+				
+		}else if(port_id > SYS_PON_PORT_MAX
+			&& port_id <= SYS_SW_GE_PORT_MAX+SYS_PON_PORT_MAX){
+			nni = if_panel_to_sw(port_id);//GE	
+			BCM_GPORT_LOCAL_SET(gnni, nni);
+			//PRINT_LOG(PRINT_VAL, "port_id=%d nni=%d, gnni=%x", port_id, nni, gnni);
+			//rv = sw_port_tpid_set(unit, gnni, PON_GE_XGE_OUTER_VID_TPID, PON_GE_XGE_INNER_VID_TPID);						
+			rv += sw_port_tpid_set(unit, gnni, 0x8100, 0x88a8);		
+		}else if(port_id > SYS_SW_GE_PORT_MAX+SYS_PON_PORT_MAX 
+			&& port_id <= SYS_PORT_MAX){
+			nni = if_panel_to_sw(port_id);//XGE
+			BCM_GPORT_LOCAL_SET(gnni, nni);
+			
+			//PRINT_LOG(PRINT_VAL, "port_id=%d nni=%d, gnni=%x", port_id, nni, gnni);
+			//rv = sw_port_tpid_set(unit, gnni, PON_GE_XGE_OUTER_VID_TPID, PON_GE_XGE_INNER_VID_TPID);						
+			rv += sw_port_tpid_set(unit, gnni, 0x8100, 0x88a8);		
+		}else{
+			print_err(" Error, port not found. (%d)", port_id);
+			break;
+		}
+					
+	}
+	
+	return rv;
+}
+
+void switch_Dos_Attack_init(void)
+{
+	int unit = 0;
+	int rv = 0;
+	rv = bcm_switch_control_set(unit, bcmSwitchDosAttackToCpu, ENABLE);	
+	if(rv)
+		print_err("Dos Attack to cpu init failed. (%d)", rv);
+	
+	rv = bcm_switch_control_set(unit, bcmSwitchDosAttackIcmp, ENABLE);	
+	if(rv)
+		print_err("Dos Attack Icmp init failed. (%d)", rv);
+	/*
+	rv = bcm_switch_control_set(unit, bcmSwitchDosAttackL4Port, ENABLE);	
+	if(rv)
+		print_err("Dos Attack L4Port init failed. (%d)", rv);
+	*/	
+}
+
+int sw_ge_fiber_mode_loop_link_down(void)
+{
+	int rv = RT_OK;
+	int i = 0;
+	bcm_port_t phy_port = 0;
+	int speed = 0;
+	int link_status = 0;
+	for(i = 1;i < 5;i++){
+		/*get GE linkstate*/
+		phy_port = geif_panel_to_sw(i);
+		bcm_port_link_status_get(0, phy_port, &link_status);
+		//PRINT_LOG(PRINT_VAL, "ge_phy_port=%d ge_link_status=%d", phy_port, link_status);
+		if(!link_status){
+			bcm_port_speed_get(0, phy_port, &speed);
+			//PRINT_LOG(PRINT_VAL, "ge_phy_port=%d ge_link_status=%d ge_speed=%d", phy_port, link_status, speed);
+			if(speed){
+				if(i == 1)
+					sh_process_command(0, "phy ge10 0 0x1140");
+				else if(i == 2)
+					sh_process_command(0, "phy ge11 0 0x1140");
+				else if(i == 3)
+					sh_process_command(0, "phy ge12 0 0x1140");
+				else if(i == 4)
+					sh_process_command(0, "phy ge13 0 0x1140");
+				else
+					continue;
+					
+				sh_process_command(0, "phy ge10-ge13 0 0x1140");
+			}
+			
+		} 		
+	
+		time_wait(TIME_DELAY_100MS);
+	
+	}
+
+
+	return rv;
+}
+
+int sw_packet_pro_to_cpu_init()
+{
+	int rv = 0;
+	int unit = 0;
+	
+	/*packet arp request to cpu*/
+	/*bcmSwitchArpDhcpToCpu*/
+	#if 0
+	rv = bcm_switch_control_set(0, bcmSwitchArpRequestToCpu, ENABLE);
+	if(rv != BCM_E_NONE){
+		print_err("ERROR ARP to cpu [%d].", rv);
+		return IPC_ERROR;
+	}
+	
+	rv = bcm_switch_control_set(0, bcmSwitchArpReplyToCpu, ENABLE);
+	if (rv != BCM_E_NONE){
+		print_err("ERROR ARP to cpu [%d].", rv);
+		return RT_ERR;	
+	}
+	
+	rv = bcm_switch_control_set(0, bcmSwitchArpRequestDrop, ENABLE);
+	if (rv != BCM_E_NONE){
+		print_err("ERROR ARP to cpu [%d].", rv);
+		return RT_ERR;	
+	}
+	
+	rv = bcm_switch_control_set(0, bcmSwitchArpReplyDrop, ENABLE);
+	if (rv != BCM_E_NONE){
+		print_err("ERROR ARP to cpu [%d].", rv);
+		return RT_ERR;	
+	}
+
+	/*packet dhcp copy to cpu*/
+	rv = bcm_switch_control_set(0, bcmSwitchDhcpPktToCpu, ENABLE);
+	if(rv != BCM_E_NONE){
+		print_err("ERROR DHCP to cpu [%d].", rv);
+		return IPC_ERROR;
+	}
+
+	/*bcmSwitchDhcpPktDrop*/
+	rv = bcm_switch_control_set(0, bcmSwitchDhcpPktDrop, ENABLE);
+	if(rv != BCM_E_NONE){
+		print_err("ERROR DHCP to cpu [%d].", rv);
+		return IPC_ERROR;
+	}
+	#endif
+	rv = bcm_switch_control_set(0, bcmSwitchIgmpPktToCpu, ENABLE);
+	if (rv != BCM_E_NONE){
+		print_err("ERROR IGMP to cpu [%d].", rv);
+		return RT_ERR;	
+	}
+
+	rv = bcm_switch_control_set(0, bcmSwitchIgmpPktDrop, ENABLE);
+	if (rv != BCM_E_NONE){
+		print_err("ERROR IGMP to cpu [%d].", rv);
+		return RT_ERR;	
+	}
+	
+	return rv;
+
+}
+
+int sw_l3_route_cfg_show()
+{
+	int i = 0;
+	Foreach(i, 0, 4)
+	{
+
+		PRINT_LOG(PRINT_VAL, "dst_ipaddr=%d.%d.%d.%d"
+			, (g_l3_route_cfg[i].dst_ipaddr >> 24 
+& 0xff)
+			, (g_l3_route_cfg[i].dst_ipaddr >> 16 & 0xff)
+			, (g_l3_route_cfg[i].dst_ipaddr >> 8 & 0xff)
+			, (g_l3_route_cfg[i].dst_ipaddr >> 0 & 0xff));
+		PRINT_LOG(PRINT_VAL, "nexthop=%d.%d.%d.%d"
+			, g_l3_route_cfg[i].gw_addr>>24 & 0xff
+			, g_l3_route_cfg[i].gw_addr>>16 &0xff
+			, g_l3_route_cfg[i].gw_addr>>8 &0xff
+			, g_l3_route_cfg[i].gw_addr>>0 &0xff);
+
+		PRINT_LOG(PRINT_VAL, "l3_intf_id=%d", g_l3_route_cfg[i].l3_intf_id);
+		PRINT_LOG(PRINT_VAL, "route_flag=%d", g_l3_route_cfg[i].route_flag);
+		PRINT_LOG(PRINT_VAL, "ge_port=%d", g_l3_route_cfg[i].ge_port);
+		PRINT_LOG(PRINT_VAL, "dst_ipaddr=0x%x", g_l3_route_cfg[i].dst_ipaddr);
+		PRINT_LOG(PRINT_VAL, "gw_addr=0x%x", g_l3_route_cfg[i].gw_addr);
+		PRINT_LOG(PRINT_VAL, "netmask=0x%x", g_l3_route_cfg[i].netmask);
+				
+		PRINT_LOG(PRINT_VAL, " ");
+	}
+
+
+}
+
+int sw_l3_route_rule_show()
+{
+	int i = 0;
+	Foreach(i, 0, l3_RULE_MAX)
+	{
+		
+		PRINT_LOG(PRINT_VAL, "i=%d", i);
+		PRINT_LOG(PRINT_VAL, "dst_ipaddr=%d.%d.%d.%d"
+			, (g_l3_rule[i].dst_ipaddr >> 24 
+& 0xff)
+			, (g_l3_rule[i].dst_ipaddr >> 16 & 0xff)
+			, (g_l3_rule[i].dst_ipaddr >> 8 & 0xff)
+			, (g_l3_rule[i].dst_ipaddr >> 0 & 0xff));
+		PRINT_LOG(PRINT_VAL, "nexthop=%d.%d.%d.%d"
+			, g_l3_rule[i].gw_addr>>24 & 0xff
+			, g_l3_rule[i].gw_addr>>16 &0xff
+			, g_l3_rule[i].gw_addr>>8 &0xff
+			, g_l3_rule[i].gw_addr>>0 &0xff);
+
+		PRINT_LOG(PRINT_VAL, "ge_port=%d", g_l3_route_cfg[i].ge_port);
+		PRINT_LOG(PRINT_VAL, "dst_ipaddr=0x%x", g_l3_rule[i].dst_ipaddr);
+		PRINT_LOG(PRINT_VAL, "gw_addr=0x%x", g_l3_rule[i].gw_addr);
+		PRINT_LOG(PRINT_VAL, "netmask=0x%x", g_l3_rule[i].netmask);
+		PRINT_LOG(PRINT_VAL, "l3_intf_id=0x%x", g_l3_rule[i].l3_intf_id);
+		PRINT_LOG(PRINT_VAL, "egr_entry_id=0x%x", g_l3_rule[i].egr_entry_id);
+		
+		PRINT_LOG(PRINT_VAL, " ");
+	}
+
+
+}
+int sw_l3_param_init()
+{
+	int rv;
+	int v = 0, mi = 0, mx = 4;
+	Foreach(v, mi, mx)
+	{
+		memset(&g_l3_route_cfg[v], 0x00, sizeof(g_l3_route_cfg));
+		memset(&g_l3_route_cfg[v].eth_addr, 0x00, sizeof(bcm_mac_t));
+		
+		g_l3_route_cfg[v].netif_id 	= 0;
+		g_l3_route_cfg[v].filter_id	= 0;
+		g_l3_route_cfg[v].knet_flag	= 0;
+
+		g_l3_route_cfg[v].vlan				= 0;
+		g_l3_route_cfg[v].vlan_flag		= 0;
+		
+		g_l3_route_cfg[v].dst_ipaddr 	= 0;
+		g_l3_route_cfg[v].ge_port 		= 0;
+		g_l3_route_cfg[v].gw_addr 		= 0;
+		g_l3_route_cfg[v].netmask			= 0;
+
+		g_l3_route_cfg[v].route_flag	= 0;
+		g_l3_route_cfg[v].l3_intf_id	= 0;
+	}
+
+	Foreach(v, 0, l3_RULE_MAX)
+	{		
+		memset(&g_l3_rule[v], 0x00, sizeof(g_l3_rule));
+		g_l3_rule[v].l3_intf_id			= 0;
+		g_l3_rule[v].dst_ipaddr			= 0;
+		g_l3_rule[v].ge_port				= 0;
+		g_l3_rule[v].gw_addr 				= 0;
+		g_l3_rule[v].netmask				= 0;		
+		g_l3_rule[v].egr_entry_id		= 0;
+	}
+	
+	//sw_l3_route_cfg_show();
+	//sw_l3_route_rule_show();
+	
+	return rv;
+}
+
+int sw_l3_init(void)
+{
+	int rv = 0;
+	int unit = 0;
+	#if 1
+	rv = bcm_l3_init(unit);
+	if(rv != RT_OK){
+		print_err("Error L3 initializing[%d].", rv);
+		return rv;
+	}
+	#else
+	sh_process_command(0,"l3 init");
+	#endif
+	
+	PRINT_LOG(PRINT_VAL, "l3 init...");
+	/**/
+	return rv;
+}
+
+/*sh_process_command(0,"sc l3egressmode=0x1");*/
+int sw_l3_egress_mode_set(int flag)
+{
+	int rv = 0;
+	
+	PRINT_LOG(PRINT_VAL, "flag=%d", flag);
+	if(flag == TRUE)
+		sh_process_command(0,"sc l3egressmode=0x1");
+	else
+		sh_process_command(0,"sc l3egressmode=0x0");
+
+	#if 0
+	bcm_switch_control_t type;
+	int arg;
+	type = bcmSwitchL3EgressMode;
+	rv = bcm_switch_control_get(unit, bcmSwitchL3EgressMode, &arg);
+	#endif
+
+	return rv;
+}
+
+
+
+/*l2|l3 app init*/
+int sw_app_l2_l3_init()
+{
+	int rv = 0;
+	int unit = 0;
+	
+	/*ACL init*/
+	rv = bcm_field_init(unit);
+	if (rv != BCM_E_NONE){
+		print_err("Error ACL initializing[%d].", rv);
+	}else
+		printf("FP init success... \r\n");
+
+	/*IGMP init*/
+	rv = bcm_mcast_init(unit);
+	if(rv < BCM_E_NONE){
+		print_err("Error mcast initializing[%d].", rv);
+		//sh_process_command(0, "mcast init");
+	}else
+		printf("mcast init success... \r\n");
+
+	/*sw_l3_init
+	rv = sw_l3_init();
+	if(!rv)
+		sw_l3_egress_mode_set(TRUE);
+	*/
+	
+	return rv;
+}
+
+
+void sw_acl_param_init(void)
+{
+	int aclid = 0;
+	Foreach(aclid, 1, MAX_ACL_NUM_ID)
+	{
+		memset(&g_acl_array[aclid], 0x00, sizeof(acl_entry_t));
+		//g_acl_array[aclid].acl_gp_id
+		//g_acl_array[aclid].acl_gp_id
+	}
+
+
+}
+
+int sw_service_port_bcast_ds_init(bcm_port_t port)
+{
+	int rv = 0, idx = 0;
+	int unit = 0;
+	bcm_port_t phy_port = 0;
+	bcm_gport_t guni = 0;
+	bcm_multicast_t bc_group = 0;
+	bcm_if_t encap_id = 0;
+	uint8 igmp_flag = 0;
+	bcm_vlan_t igmp_vlan;
+	bcm_vlan_port_t vlan_port;
+	
+	/*handle broadcast packet for down streams*/
+	phy_port = if_panel_to_sw(port);
+	BCM_GPORT_LOCAL_SET(guni, phy_port);
+	rv = bcm_multicast_create(unit, BCM_MULTICAST_TYPE_VLAN, &bc_group);
+	if(rv)
+		print_err("Create multicast failed.(%d)", rv);
+		
+	/*Create Vlan port*/
+	bcm_vlan_port_t_init(&vlan_port);
+
+	vlan_port.criteria = BCM_VLAN_PORT_MATCH_PORT_PON_TUNNEL;
+	vlan_port.flags = BCM_VLAN_PORT_WITH_ID;
+	vlan_port.port = guni;
+	vlan_port.vlan_port_id = VLAN_PORT_ID_MAX - SYS_PON_PORT_MAX - (SYS_PON_PORT_MAX-port);
+	vlan_port.match_tunnel_value = BCAST_GEM_ID;
+	
+	rv = bcm_vlan_port_destroy(unit, vlan_port.vlan_port_id);		
+	rv = bcm_vlan_port_create(unit, &vlan_port);
+	if(rv){
+		print_err("Create vlan port failed.(%d)", rv);
+		return RT_ERR;
+	}
+	
+	rv = bcm_multicast_vlan_encap_get(unit, bc_group, guni, vlan_port.vlan_port_id, &encap_id);
+	if(rv){
+		print_err("Get multicast vlan encap get failed.(%d)", rv);
+		return RT_ERR;
+	}
+	
+	rv = bcm_multicast_egress_add(unit, bc_group, guni, encap_id);
+	if(rv){
+		print_err("Multicast action egress add failed.(%d)", rv);
+		return RT_ERR;
+	}
+
+	idx = port-1;
+	g_vport_bcast[idx].vport_id 	= vlan_port.vlan_port_id;
+	g_vport_bcast[idx].pon_id 		= port;
+	g_vport_bcast[idx].bc_group 	= bc_group;
+	g_vport_bcast[idx].encap_id 	= encap_id;
+
+	#if 0
+	/*for destroy vlan_port test*/
+	rv = bcm_vlan_port_destroy(unit, vlan_port.vlan_port_id);
+	if(rv)
+		print_err("Destroy vlan port failed.(%d)", rv);
+	else
+		PRINT_LOG(PRINT_VAL, "Destroy vlan port success...");
+	#endif
+	
+	return RT_OK;
+}
+
+int sw_service_port_mcast_ds_init(bcm_port_t port)
+{
+	int rv = 0, idx = 0;
+	int unit = 0;
+	bcm_port_t phy_port = 0;
+	bcm_gport_t guni = 0;
+	bcm_multicast_t bc_group = 0;
+	bcm_if_t encap_id = 0;
+	uint8 igmp_flag = 0;
+	bcm_vlan_t igmp_vlan;
+	bcm_vlan_port_t vlan_port;
+	
+	/*handle multicast packet for down streams*/
+	phy_port = if_panel_to_sw(port);
+	BCM_GPORT_LOCAL_SET(guni, phy_port);
+	rv = bcm_multicast_create(unit, BCM_MULTICAST_TYPE_VLAN, &bc_group);
+	if(rv)
+		print_err("Create multicast failed.(%d)", rv);
+		
+	/*Create Vlan port*/
+	bcm_vlan_port_t_init(&vlan_port);
+
+	vlan_port.criteria = BCM_VLAN_PORT_MATCH_PORT_PON_TUNNEL;
+	vlan_port.flags = BCM_VLAN_PORT_WITH_ID;
+	vlan_port.port = guni;
+	vlan_port.vlan_port_id = VLAN_PORT_ID_MAX - (SYS_PON_PORT_MAX - port);
+	vlan_port.match_tunnel_value = MCAST_GEM_ID;
+	
+	rv = bcm_vlan_port_destroy(unit, vlan_port.vlan_port_id);		
+	rv = bcm_vlan_port_create(unit, &vlan_port);
+	if(rv){
+		print_err("Create vlan port failed.(%d)", rv);
+		return RT_ERR;
+	}
+	
+	rv = bcm_multicast_vlan_encap_get(unit, bc_group, guni, vlan_port.vlan_port_id, &encap_id);
+	if(rv){
+		print_err("Get multicast vlan encap get failed.(%d)", rv);
+		return RT_ERR;
+	}
+	
+	rv = bcm_multicast_egress_add(unit, bc_group, guni, encap_id);
+	if(rv){
+		print_err("Multicast action egress add failed.(%d)", rv);
+		return RT_ERR;
+	}
+
+	idx = port-1;
+	g_vport_igmp[idx].vport_id 	= vlan_port.vlan_port_id;
+	g_vport_igmp[idx].pon_id 		= port;
+	g_vport_igmp[idx].bc_group 	= bc_group;
+	g_vport_igmp[idx].encap_id 	= encap_id;
+
+	#if 0
+	/*for destroy vlan_port test*/
+	rv = bcm_vlan_port_destroy(unit, vlan_port.vlan_port_id);
+	if(rv)
+		print_err("Destroy vlan port failed.(%d)", rv);
+	else
+		PRINT_LOG(PRINT_VAL, "Destroy vlan port success...");
+	#endif
+	
+	return RT_OK;
+}
+
+void sw_service_port_cfg_show(void)
+{
+	int idx = 0;
+	Foreach(idx, 0, 16)
+	{
+		PRINT_LOG(PRINT_VAL, "g_vport_bcast[%d]=0x%d pon_id=%d bc_group=0x%d encap_id=0x%d"
+				, idx
+				, g_vport_bcast[idx].vport_id
+				, g_vport_bcast[idx].pon_id
+				, g_vport_bcast[idx].bc_group
+				, g_vport_bcast[idx].encap_id);
+
+	}
+
+	PRINT_LOG(PRINT_VAL, " ");
+
+	Foreach(idx, 0, 16)
+	{
+		PRINT_LOG(PRINT_VAL, "g_vport_igmp[%d]=%d pon_id=%d bc_group=0x%d encap_id=0x%d"
+				, idx
+				, g_vport_igmp[idx].vport_id
+				, g_vport_igmp[idx].pon_id
+				, g_vport_igmp[idx].bc_group
+				, g_vport_igmp[idx].encap_id);
+
+	}
+
+}
+
+int sw_service_port_init(void)
+{
+	int idx = 0, rv = 0;
+	bcm_port_t pon_port = 0;
+	
+	for(idx = V_PORT_MIN; idx < V_PORT_MAX;idx++)
+	{			
+		memset(&g_Vport[idx], 0x00, sizeof(sw_service_port_tbl_t));
+		g_Vport[idx].id					= -1;
+		g_Vport[idx].flag 			= -1;
+		g_Vport[idx].gport 			= -1;
+		g_Vport[idx].gem_idx 		= -1;
+		g_Vport[idx].gemport_id = -1;
+		g_Vport[idx].pon_id 		= -1;
+		g_Vport[idx].onu_id 		= -1;
+		g_Vport[idx].vlan 			= 0;
+		g_Vport[idx].cvlan 			= 0;
+		g_Vport[idx].svlan 			= 0;
+		g_Vport[idx].bc_group		= 0;
+		g_Vport[idx].encap_id		= 0;
+		
+	}
+
+	#if 0
+	for(idx = 0;idx < 5;idx++){
+		PRINT_LOG(PRINT_VAL, "g_Vport[%d] id=0x%x gport=%d bc_group=%d encap_id=%d"
+				, idx
+				, g_Vport[idx].id				
+				, g_Vport[idx].gport
+				, g_Vport[idx].bc_group
+				, g_Vport[idx].encap_id);
+
+	}
+	#endif
+
+	/*VP(4093) downstreams pon port 1-16 for broadcast*/
+	memset(&g_vport_bcast, 0x00, sizeof(g_vport_bcast));
+	for(pon_port=SYS_PON_PORT_MIN;pon_port<=SYS_PON_PORT_MAX;pon_port++){
+		sw_service_port_bcast_ds_init(pon_port);
+	}
+	
+	/*VP(4095) downstreams pon port 1-16 for igmp*/
+	memset(&g_vport_igmp, 0x00, sizeof(g_vport_igmp));
+	for(pon_port=SYS_PON_PORT_MIN;pon_port<=SYS_PON_PORT_MAX;pon_port++){
+		sw_service_port_mcast_ds_init(pon_port);
+	}
+
+//	sw_service_port_cfg_show();
+		
+	#if 0
+
+	igmp_flag = sw_service_port_check_mac_igmp(&mcaddr, igmp_vlan);
+	PRINT_LOG(PRINT_VAL, "igmp_flag=0x%x", igmp_flag);
+	if(igmp_flag == TRUE){
+				
+		rv = bcm_multicast_create(unit, BCM_MULTICAST_TYPE_VLAN, &bc_group);
+		if(rv)
+			print_err("Create multicast failed.(%d)", rv);
+		PRINT_LOG(PRINT_VAL, "bc_group=0x%x", bc_group);
+
+		/*Create Vlan port*/
+		bcm_vlan_port_t_init(&vlan_port);
+
+		vlan_port.flags = BCM_VLAN_PORT_WITH_ID;
+		vlan_port.port = guni;
+		vlan_port.vlan_port_id = 0x44000001+8190;
+		vlan_port.criteria = BCM_VLAN_PORT_MATCH_PORT_PON_TUNNEL;
+		vlan_port.match_tunnel_value = MCAST_GEM_ID;
+
+		rv = bcm_vlan_port_destroy(unit, vlan_port.vlan_port_id);
+		if(rv)
+			print_err("Destroy VLAN port failed.(%d)", rv);
+			
+		rv = bcm_vlan_port_create(unit, &vlan_port);
+		if(rv){
+			print_err("VLAN port create failed.(%d)", rv);
+			return SW_VP_ERR;
+		}
+
+		mcaddr.cos_dst = 0;
+		mcaddr.l2mc_index = -1;
+		mcaddr.distribution_class = 0;
+		mcaddr.flags = BCM_MULTICAST_TYPE_VLAN;
+
+		rv = bcm_multicast_vlan_encap_get(unit, bc_group, guni, vlan_port.vlan_port_id, &encap_id);
+		if(rv){
+			print_err("Get multicast vlan encap get failed.(%d)", rv);
+			return RT_ERR;
+		}
+
+		bcm_l2_addr_t l2_addr;
+		bcm_mac_t bc_mac;
+
+		/*Add igmp group all*/
+		int i = 0;
+		int igmp_addr = 0;
+		ulong igmp_addr_s = 0;
+		ulong igmp_addr_e = 0;
+		igmp_addr_s = g_igmp_groupaddr_vlan_config[i]->igmp_groupadd_start_ip;
+		igmp_addr_e = g_igmp_groupaddr_vlan_config[i]->igmp_groupadd_end_ip;
+		for(i = igmp_addr_s; i <= igmp_addr_e;i++){
+			memset(&l2_addr, 0x00, sizeof(bcm_l2_addr_t));
+			memset(&bc_mac, 0x00, sizeof(bcm_mac_t));
+		
+			igmp_addr = i >> 16 & 0xff;
+			mcaddr.mac[3] = igmp_addr;
+			
+			igmp_addr = i >> 8 & 0xff;
+			mcaddr.mac[4] = igmp_addr;
+			
+			igmp_addr = i >> 0 & 0xff;
+			mcaddr.mac[5] = igmp_addr;
+
+			memcpy(&bc_mac, &mcaddr.mac, sizeof(bcm_mac_t));
+			bcm_l2_addr_t_init(&l2_addr, bc_mac, svlan);
+			
+			//l2_addr.flags = BCM_L2_STATIC|BCM_L2_MCAST;
+			l2_addr.flags = BCM_L2_STATIC;
+			l2_addr.l2mc_group = bc_group;
+			l2_addr.encap_id = encap_id;
+			l2_addr.port = guni;
+			
+			rv = bcm_l2_addr_add(0, &l2_addr);
+			if(rv)
+				print_err("L2 addr add failed.(%d)", rv);
+		}
+
+
+		//rv = bcm_multicast_egress_delete(unit, bc_group, guni, encap_id);
+		rv = bcm_multicast_egress_add(unit, bc_group, guni, encap_id);
+		if(rv){
+			print_err("Multicast action egress add failed.(%d)", rv);
+			return RT_ERR;
+		}
+		
+	}
+	#endif
+
+	sh_process_command(0, "modify port 1 40 v4ipmc_enable=0,v6ipmc_enable=0");
+  return RT_OK;
+
+}
+
+
+
+int switch_app_init(void)
+{
+	
+	char *name="ddddd";
+	short rc = 0;
+	bcm_pbmp_t pbmp;
+	int sw_init_completed;
+
+	//return 0;
+	#ifdef TSCH_TS8010  //modified by lhua @20181015
+	printf("start ts8010 switch app ........ \r\n");
+	#elif TSCH_TS8008
+	printf("start ts8008 switch app ........ \r\n");
+	#else    //default ts8008 config
+	printf("start ts8008+ switch app ........ \r\n");
+	#endif
+	zlog_default = openzlog ("switch", ZLOG_SWITCH, 0, LOG_DAEMON);     //open by YCM @20180807
+
+	signal(SIGTERM, SIG_IGN);
+	signal(SIGINT, SIG_IGN);
+
+	memset(&pbmp,0,sizeof(bcm_pbmp_t));
+	ipc_module_init(MODULE_SWITCH, "switch application", switch_msg_process);
+
+	//QUICKTURN
+
+	//sh_process_command(0, "rtc sync");
+	//print_debug("sw_pon_manage_port_knet_filter_init");
+	
+	bcm_switch_port_cfg_init(); 	
+	switch_init();
+	switch_led_init();
+	//Modified by King Zhu@20180713 for PON port no link-up.
+	//switch_pon_port_init();
+
+	pbmp.pbits[0] = 0x01;
+	pbmp.pbits[1] = 0x00;
+	rc = bcm_vlan_port_remove(0, 1, pbmp);
+	//print_debug("over remove vlan(%d) %d", 1, rc);
+
+	cs8022_manage_interface_init();
+	switch_hardware_init();	
+
+	sw_rstp_param_init();
+	//sw_rstp_packet_to_cpu();//modified @20181226
+	switch_port_isolate();
+	ipc_subcriber_event(PUSH_EVENT_PON_LOS_ALARM_EVENT);    //added by YCM @20160630
+	sw_init_completed = 0;
+	ipc_push_event(PUSH_EVENT_SWITCH_INIT_COMPLETE, &sw_init_completed,sizeof(int));
+	igmp_process_init();
+
+	pon_ge_xge_tpid_init();
+	switch_acl_global_init();
+	switch_Dos_Attack_init();
+  sw_pppoe_relay_start(); //Add by sammy@2018/12/3 for L3 pppoe relay
+    
+	//sw_net_interface_init();
+	sw_packet_pro_to_cpu_init();
+	//sw_knet_netif_filter_vlan_init();
+	sw_l3_param_init();
+	sw_app_l2_l3_init();
+	sw_acl_param_init();
+	/*Init Virtual Port param*/
+	sw_service_port_init();
+	
+	ts_sw_dhcp_init();
+	
+	TELL_MONITOR("bcm.user");
+
+#if 1
+	while(1){
+		//PRINT_LOG(PRINT_VAL, "Get GE link state start...");
+		/*reset PHY(GE), if speed is TRUE and link down*/		
+		//sw_ge_fiber_mode_loop_link_down();
+			
+		time_wait(TIME_DELAY_10S);
+
+	};
+#endif /* 0 */
+
+	return RT_OK;
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
